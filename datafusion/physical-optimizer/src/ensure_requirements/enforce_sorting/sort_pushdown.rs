@@ -5,10 +5,7 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::utils::{
-    add_sort_above_with_distribution, is_sort, is_sort_preserving_merge, is_union,
-    is_window,
-};
+use crate::utils::{add_sort_above_with_distribution, is_sort, is_union, is_window};
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -132,7 +129,7 @@ fn min_fetch(f1: Option<usize>, f2: Option<usize>) -> Option<usize> {
 }
 
 /// Returns whether a fetch on `plan` can move to its input.
-fn can_push_fetch_through(plan: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn can_push_fetch_through(plan: &Arc<dyn ExecutionPlan>) -> bool {
     match plan.limit_behavior() {
         LimitBehavior::MoveToInput => true,
         LimitBehavior::Merge => plan.fetch().is_none(),
@@ -311,11 +308,16 @@ fn pushdown_sorts_helper(
                 sort_ordering.clone().into(),
                 parent_requirement.first().clone(),
             );
-            sort_push_down.data.ordering_requirement = if current_is_stricter {
-                Some(OrderingRequirements::from(sort_ordering))
-            } else {
-                Some(parent_requirement)
-            };
+            // A fetched sort selects rows using its own keys. Even if those
+            // keys satisfy the parent ordering, replacing them with a weaker
+            // ordering can change which rows survive (e.g. a lossy cast can
+            // introduce ties). Keep the selection keys in that case.
+            sort_push_down.data.ordering_requirement =
+                if current_is_stricter || (sort_fetch.is_some() && satisfy_parent) {
+                    Some(OrderingRequirements::from(sort_ordering))
+                } else {
+                    Some(parent_requirement)
+                };
             // Recursive call to helper, so it doesn't transform_down and miss
             // the new node (previous child of sort):
             return pushdown_sorts_helper(sort_push_down);
@@ -519,21 +521,10 @@ fn pushdown_requirement_to_children(
         } else {
             Ok(None)
         }
-    } else if plan.is::<SortPreservingMergeExec>() && plan.fetch().is_some() {
-        // Push down through a fetched merge when:
-        // - requirement is aligned with output ordering
-        // - it preserves ordering during execution
-        // Refining a fetched merge must preserve the ordering that selected its rows.
-        let Some(ordering) = plan.output_ordering() else {
-            return Ok(None);
-        };
-        Ok(plan
-            .equivalence_properties()
-            .requirements_compatible(
-                parent_required.first().clone(),
-                ordering.clone().into(),
-            )
-            .then(|| vec![Some(parent_required)]))
+    } else if plan.is::<SortPreservingMergeExec>() {
+        // A merge orders rows across partitions only by its own keys, and this
+        // function doesn't rewrite them. Keep the finer parent sort above it.
+        Ok(None)
     } else if is_union(plan) {
         // `UnionExec` does not have real sort requirements for its input, we
         // just propagate the sort requirements down:
@@ -588,21 +579,6 @@ fn pushdown_requirement_to_children(
         // Keep sorts above RepartitionExec even when a single input partition
         // lets it preserve order; pushing the sort below it provides no benefit.
         Ok(None)
-    } else if is_sort_preserving_merge(plan) {
-        let new_ordering = LexOrdering::from(parent_required.first().clone());
-        let mut spm_eqs = plan.equivalence_properties().clone();
-        let old_ordering = spm_eqs.output_ordering().unwrap();
-        // Sort preserving merge will have new ordering, one requirement above is pushed down to its below.
-        let change = spm_eqs.reorder(new_ordering)?;
-        if !change || spm_eqs.ordering_satisfy(old_ordering)? {
-            // Can push-down through SortPreservingMergeExec, because parent requirement is finer
-            // than SortPreservingMergeExec output ordering.
-            Ok(Some(vec![Some(parent_required)]))
-        } else {
-            // Do not push-down through SortPreservingMergeExec when
-            // ordering requirement invalidates requirement of sort preserving merge exec.
-            Ok(None)
-        }
     } else if let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() {
         handle_hash_join(hash_join, parent_required)
     } else {
