@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::physical_expr::PhysicalExpr;
 
+use arrow::array::timezone::Tz;
 use arrow::compute::{CastOptions, can_cast_types};
 use arrow::datatypes::{DataType, DataType::*, Field, FieldRef, Metadata, Schema};
 use arrow::record_batch::RecordBatch;
@@ -15,10 +16,12 @@ use arrow::util::display::{ArrayFormatterFactory, DurationFormat, FormatOptions}
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::format::DEFAULT_FORMAT_OPTIONS;
+use datafusion_common::metadata::has_extension_type_metadata;
 use datafusion_common::nested_struct::{
     requires_nested_struct_cast, validate_data_type_compatibility,
 };
 use datafusion_common::{Result, not_impl_err};
+use datafusion_expr_common::casts::is_lossless_decimal_cast;
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_expr_common::sort_properties::ExprProperties;
@@ -129,6 +132,17 @@ impl Hash for OwnedCastOptions {
 /// (e.g., `List<Struct>`, `Dictionary<_, Struct>`).
 fn can_cast_named_struct_types(source: &DataType, target: &DataType) -> bool {
     validate_data_type_compatibility("", source, target).is_ok()
+}
+
+/// Planning-time check shared by CAST and TRY_CAST. Struct casts (including
+/// nested ones) are checked by field name, matching `ColumnarValue::cast_to`
+/// at runtime.
+pub(crate) fn can_plan_cast(source: &DataType, target: &DataType) -> bool {
+    if requires_nested_struct_cast(source, target) {
+        can_cast_named_struct_types(source, target)
+    } else {
+        can_cast_types(source, target)
+    }
 }
 
 /// CAST expression casts an expression to a specific data type and returns a runtime error on invalid cast
@@ -374,9 +388,23 @@ impl CastExpr {
     }
 }
 
-/// UTC and fixed offsets have no timezone transitions.
+/// A zone's current offset alone cannot rule out historical transitions.
 fn is_fixed_offset(tz: &str) -> bool {
-    tz == "UTC" || tz.starts_with(['+', '-'])
+    if tz.starts_with(['+', '-']) || tz.starts_with("Etc/GMT") {
+        return tz.parse::<Tz>().is_ok();
+    }
+    matches!(
+        tz.strip_prefix("Etc/").unwrap_or(tz),
+        "UTC"
+            | "UCT"
+            | "Universal"
+            | "Zulu"
+            | "GMT"
+            | "GMT0"
+            | "GMT+0"
+            | "GMT-0"
+            | "Greenwich"
+    )
 }
 
 fn is_binary(data_type: &DataType) -> bool {
@@ -650,8 +678,14 @@ impl PhysicalExpr for CastExpr {
     }
 
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
-        // Cast current node's interval to the right type:
-        children[0].cast_to(self.cast_type(), &self.cast_options())
+        let input = children[0];
+        let target = self.cast_type();
+        // If a cast can reverse the order of values, the converted endpoints
+        // may no longer bound all converted values.
+        if !is_order_preserving_cast(&input.data_type(), target) {
+            return Interval::make_unbounded(target);
+        }
+        input.cast_to(target, &self.cast_options())
     }
 
     fn propagate_constraints(
@@ -723,11 +757,18 @@ impl PhysicalExpr for CastExpr {
 /// Many-to-one casts, such as Float64 to Int32, cannot generally be inverted this way:
 /// an output of 0 does not imply an input of 0.0.
 /// Returns false for unrecognized conversions so the input range remains unchanged.
-fn can_propagate_cast_constraints(source: &DataType, target: &DataType) -> bool {
+pub(crate) fn can_propagate_cast_constraints(
+    source: &DataType,
+    target: &DataType,
+) -> bool {
     CastExpr::check_bigger_cast(target, source)
         || (source.is_integer() && target.is_integer())
         // NaN bounds are unbounded; finite Float32 values widen exactly.
         || (*source == Float32 && *target == Float64)
+        // An integer or decimal cast to a decimal that keeps every value.
+        // Casting bounds back to the source then rounds to a neighboring
+        // representable value, which never excludes a valid input.
+        || is_lossless_decimal_cast(source, target)
 }
 
 #[cfg(feature = "proto")]
@@ -807,13 +848,7 @@ pub fn cast_with_options(
         return Ok(Arc::clone(&expr));
     }
 
-    let can_build_cast = if requires_nested_struct_cast(&expr_type, &cast_type) {
-        can_cast_named_struct_types(&expr_type, &cast_type)
-    } else {
-        can_cast_types(&expr_type, &cast_type)
-    };
-
-    if !can_build_cast {
+    if !can_plan_cast(&expr_type, &cast_type) {
         return not_impl_err!("Unsupported CAST from {expr_type} to {cast_type}");
     }
 
@@ -849,26 +884,12 @@ pub fn cast_with_target_field(
     // Otherwise we need the CastExpr to strip extension metadata from the source.
     if expr_type == *cast_type && is_type_only {
         let source_field = expr.return_field(input_schema)?;
-        let has_extension_metadata = source_field
-            .metadata()
-            .contains_key(EXTENSION_TYPE_NAME_KEY);
-        if !has_extension_metadata {
+        if !has_extension_type_metadata(source_field.metadata()) {
             return Ok(Arc::clone(&expr));
         }
     }
 
-    let can_build_cast = if requires_nested_struct_cast(&expr_type, cast_type) {
-        // Allow casts involving structs (including nested inside Lists, Dictionaries,
-        // etc.) that pass name-based compatibility validation. This validation is
-        // applied at planning time (now) to fail fast, rather than deferring errors
-        // to execution time. The name-based casting logic will be executed at runtime
-        // via ColumnarValue::cast_to.
-        can_cast_named_struct_types(&expr_type, cast_type)
-    } else {
-        can_cast_types(&expr_type, cast_type)
-    };
-
-    if !can_build_cast {
+    if !can_plan_cast(&expr_type, cast_type) {
         return not_impl_err!("Unsupported CAST from {expr_type} to {cast_type}");
     }
 
@@ -927,6 +948,83 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn test_cast_evaluate_bounds() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("x", Int32, true)]);
+        let input = Interval::make(Some(2_i32), Some(10_i32))?;
+
+        // "10" sorts before "2", so casting the endpoints would invert the bounds.
+        let string = CastExpr::new(col("x", &schema)?, Utf8, None);
+        assert_eq!(
+            string.evaluate_bounds(&[&input])?,
+            Interval::make_unbounded(&Utf8)?
+        );
+
+        let integer = CastExpr::new(col("x", &schema)?, Int64, None);
+        assert_eq!(
+            integer.evaluate_bounds(&[&input])?,
+            Interval::make(Some(2_i64), Some(10_i64))?
+        );
+
+        // Forward bounds only require monotonicity, not an invertible cast.
+        let schema = Schema::new(vec![Field::new("x", Float64, true)]);
+        let input = Interval::make(Some(2.25_f64), Some(10.75_f64))?;
+        let truncate = CastExpr::new(col("x", &schema)?, Int32, None);
+        assert_eq!(
+            truncate.evaluate_bounds(&[&input])?,
+            Interval::make(Some(2_i32), Some(10_i32))?
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_evaluate_bounds_timezones() -> Result<()> {
+        let source = Timestamp(TimeUnit::Second, None);
+        let schema = Schema::new(vec![Field::new("x", source, true)]);
+        let bound = |v, tz| ScalarValue::TimestampSecond(Some(v), tz);
+        let input = Interval::try_new(bound(0, None), bound(3600, None))?;
+        for (tz, offset_seconds) in [
+            ("UTC", Some(0)),
+            ("Etc/UTC", Some(0)),
+            ("GMT", Some(0)),
+            ("Etc/GMT", Some(0)),
+            ("GMT0", Some(0)),
+            ("GMT+0", Some(0)),
+            ("GMT-0", Some(0)),
+            ("Greenwich", Some(0)),
+            ("UCT", Some(0)),
+            ("Universal", Some(0)),
+            ("Zulu", Some(0)),
+            ("Etc/Zulu", Some(0)),
+            ("+00:00", Some(0)),
+            ("+05:30", Some(19_800)),
+            ("-05:00", Some(-18_000)),
+            // Etc/GMT uses the opposite sign from numeric UTC offsets.
+            ("Etc/GMT+5", Some(-18_000)),
+            ("Etc/GMT-3", Some(10_800)),
+            ("America/New_York", None),
+            // Kathmandu changed its offset without observing DST.
+            ("Asia/Kathmandu", None),
+        ] {
+            let tz: Arc<str> = tz.into();
+            let target = Timestamp(TimeUnit::Second, Some(Arc::clone(&tz)));
+            let expected = if let Some(offset) = offset_seconds {
+                Interval::try_new(
+                    bound(-offset, Some(Arc::clone(&tz))),
+                    bound(3600 - offset, Some(Arc::clone(&tz))),
+                )?
+            } else {
+                Interval::make_unbounded(&target)?
+            };
+            let cast = CastExpr::new(col("x", &schema)?, target, None);
+            let result = cast.evaluate_bounds(&[&input])?;
+            assert_eq!(result, expected, "{tz}");
+            assert_eq!(result.data_type(), expected.data_type(), "{tz}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_cast_constraint_propagation() -> Result<()> {
         for (source, target, propagates) in [
             (Utf8, Int32, false),
@@ -949,6 +1047,16 @@ mod tests {
             (Int32, Float64, true),
             (Float32, Float64, true),
             (Decimal128(4, 1), Decimal128(4, 1), true),
+            (Decimal128(4, 1), Decimal128(6, 2), true),
+            (Decimal128(15, 2), Decimal128(30, 15), true),
+            (Decimal32(9, 2), Decimal128(20, 4), true),
+            (Decimal128(6, 2), Decimal128(6, 3), false),
+            (Decimal128(6, 2), Decimal128(8, 1), false),
+            (Int32, Decimal128(11, 1), true),
+            (Int32, Decimal128(10, 1), false),
+            (Int64, Decimal128(19, 0), true),
+            (Int64, Decimal128(18, 0), false),
+            (UInt64, Decimal128(20, 0), true),
         ] {
             let schema = Schema::new(vec![Field::new("x", source.clone(), true)]);
             let expr = CastExpr::new(col("x", &schema)?, target.clone(), None);
@@ -965,6 +1073,83 @@ mod tests {
                 Some(expected),
                 "{source} -> {target}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_decimal_widening_constraint_boundaries() -> Result<()> {
+        fn scalar(data_type: &DataType, value: i128) -> ScalarValue {
+            match data_type {
+                Int8 => ScalarValue::Int8(Some(value as i8)),
+                Int32 => ScalarValue::Int32(Some(value as i32)),
+                Int64 => ScalarValue::Int64(Some(value as i64)),
+                Decimal32(p, s) => ScalarValue::Decimal32(Some(value as i32), *p, *s),
+                Decimal64(p, s) => ScalarValue::Decimal64(Some(value as i64), *p, *s),
+                Decimal128(p, s) => ScalarValue::Decimal128(Some(value), *p, *s),
+                Decimal256(p, s) => {
+                    ScalarValue::Decimal256(Some(i256::from_i128(value)), *p, *s)
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // (source, target, scale factor, extreme unscaled source value)
+        for (source, target, factor, extreme) in [
+            (Decimal128(3, 2), Decimal128(5, 3), 10, 999),
+            // Cross-width widening:
+            (Decimal32(4, 2), Decimal128(10, 4), 100, 9999),
+            (Decimal64(5, 1), Decimal256(10, 3), 100, 99999),
+            // Negative scale:
+            (Decimal128(3, -1), Decimal128(5, 0), 10, 999),
+            // Integer sources:
+            (Int8, Decimal128(5, 2), 100, i8::MAX as i128),
+            (Int32, Decimal128(11, 1), 10, i32::MAX as i128),
+            (Int64, Decimal128(21, 2), 100, i64::MAX as i128),
+        ] {
+            // Source values near zero and near the extremes of the precision:
+            let values: Vec<i128> = (-5..=5)
+                .chain(extreme - 5..=extreme)
+                .chain(-extreme..=-extreme + 5)
+                .collect();
+            // Output bounds at, between, and just past the widened values,
+            // including past the source's extremes, so casting back rounds in
+            // both directions and overflows:
+            let mut bounds: Vec<i128> = values
+                .iter()
+                .flat_map(|v| {
+                    let w = v * factor;
+                    [w - factor, w - 1, w, w + 1, w + factor / 2, w + factor]
+                })
+                .collect();
+            bounds.sort_unstable();
+            bounds.dedup();
+
+            let schema =
+                Arc::new(Schema::new(vec![Field::new("x", source.clone(), false)]));
+            let expr = CastExpr::new(col("x", &schema)?, target.clone(), None);
+            let input = Interval::make_unbounded(&source)?;
+            for (i, lower) in bounds.iter().enumerate() {
+                for upper in &bounds[i..] {
+                    let output = Interval::try_new(
+                        scalar(&target, *lower),
+                        scalar(&target, *upper),
+                    )?;
+                    let propagated =
+                        expr.propagate_constraints(&output, &[&input])?.unwrap();
+                    assert_eq!(propagated.len(), 1);
+                    for value in &values {
+                        if output.contains_value(scalar(&target, value * factor))? {
+                            assert!(
+                                propagated[0].contains_value(scalar(&source, *value))?,
+                                "{source} -> {target}: input={value}, output={output}, \
+                                 propagated={:?}",
+                                propagated[0]
+                            );
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2217,10 +2402,18 @@ mod tests {
             (Date64, Timestamp(Second, None), true),
             (Date32, Timestamp(Second, timezone.clone()), true),
             (Date64, Timestamp(Second, Some("+08:00".into())), true),
+            (Date64, Timestamp(Second, Some("Etc/GMT-14".into())), true),
             (Date64, Timestamp(Second, timezone.clone()), false),
             (Timestamp(Second, None), Date32, true),
             (Timestamp(Second, None), Date64, true),
             (Timestamp(Second, Some("UTC".into())), Date32, true),
+            (
+                Timestamp(Second, Some("Etc/Universal".into())),
+                Date32,
+                true,
+            ),
+            (Timestamp(Second, Some("Etc/GMT+12".into())), Date64, true),
+            (Timestamp(Second, Some("Etc/GMT+13".into())), Date64, false),
             (Timestamp(Second, Some("+08:00".into())), Date32, true),
             (Timestamp(Second, Some("+08:00".into())), Date64, true),
             (Timestamp(Second, timezone.clone()), Date32, false),
@@ -2422,22 +2615,23 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        converted.windows(2).find_map(|w| {
-            let ((i, left), (j, right)) = (&w[0], &w[1]);
-            let cmp = make_comparator(left, right, SortOptions::default()).unwrap();
-            cmp(0, 0).is_gt().then(|| {
-                let value = |array: &ArrayRef, i| {
-                    ScalarValue::try_from_array(array, i).unwrap().to_string()
-                };
-                format!(
-                    "{} -> {}, but {} -> {}",
-                    value(samples, *i),
-                    value(left, 0),
-                    value(samples, *j),
-                    value(right, 0),
-                )
+        converted
+            .array_windows()
+            .find_map(|[(i, left), (j, right)]| {
+                let cmp = make_comparator(left, right, SortOptions::default()).unwrap();
+                cmp(0, 0).is_gt().then(|| {
+                    let value = |array: &ArrayRef, i| {
+                        ScalarValue::try_from_array(array, i).unwrap().to_string()
+                    };
+                    format!(
+                        "{} -> {}, but {} -> {}",
+                        value(samples, *i),
+                        value(left, 0),
+                        value(samples, *j),
+                        value(right, 0),
+                    )
+                })
             })
-        })
     }
 
     /// Checks `is_order_preserving_cast` against the casts that `CastExpr` and

@@ -14,8 +14,10 @@ use crate::type_coercion::binary::{BinaryTypeCoercer, comparison_coercion};
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     DataType, IntervalDayTime, IntervalMonthDayNano, IntervalUnit,
+    MAX_DECIMAL32_FOR_EACH_PRECISION, MAX_DECIMAL64_FOR_EACH_PRECISION,
     MAX_DECIMAL128_FOR_EACH_PRECISION, MAX_DECIMAL256_FOR_EACH_PRECISION,
-    MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit,
+    MIN_DECIMAL32_FOR_EACH_PRECISION, MIN_DECIMAL64_FOR_EACH_PRECISION,
+    MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit, i256,
 };
 use datafusion_common::rounding::{alter_fp_rounding_mode, next_down, next_up};
 use datafusion_common::{
@@ -24,7 +26,14 @@ use datafusion_common::{
 };
 
 macro_rules! get_extreme_value {
-    ($extreme:ident, $DECIMAL128_ARRAY:ident, $DECIMAL256_ARRAY:ident, $value:expr) => {
+    (
+        $extreme:ident,
+        $DECIMAL32_ARRAY:ident,
+        $DECIMAL64_ARRAY:ident,
+        $DECIMAL128_ARRAY:ident,
+        $DECIMAL256_ARRAY:ident,
+        $value:expr
+    ) => {
         match $value {
             DataType::UInt8 => ScalarValue::UInt8(Some(u8::$extreme)),
             DataType::UInt16 => ScalarValue::UInt16(Some(u16::$extreme)),
@@ -71,6 +80,16 @@ macro_rules! get_extreme_value {
             DataType::Interval(IntervalUnit::MonthDayNano) => {
                 ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::$extreme))
             }
+            DataType::Decimal32(precision, scale) => ScalarValue::Decimal32(
+                Some($DECIMAL32_ARRAY[*precision as usize]),
+                *precision,
+                *scale,
+            ),
+            DataType::Decimal64(precision, scale) => ScalarValue::Decimal64(
+                Some($DECIMAL64_ARRAY[*precision as usize]),
+                *precision,
+                *scale,
+            ),
             DataType::Decimal128(precision, scale) => ScalarValue::Decimal128(
                 Some($DECIMAL128_ARRAY[*precision as usize]),
                 *precision,
@@ -87,7 +106,15 @@ macro_rules! get_extreme_value {
 }
 
 macro_rules! value_transition {
-    ($bound:ident, $direction:expr, $value:expr) => {
+    (
+        $bound:ident,
+        $direction:expr,
+        $DECIMAL32_ARRAY:ident,
+        $DECIMAL64_ARRAY:ident,
+        $DECIMAL128_ARRAY:ident,
+        $DECIMAL256_ARRAY:ident,
+        $value:expr
+    ) => {
         match $value {
             UInt8(Some(value)) if value == u8::$bound => UInt8(None),
             UInt16(Some(value)) if value == u16::$bound => UInt16(None),
@@ -133,6 +160,28 @@ macro_rules! value_transition {
                 if value == arrow::datatypes::IntervalMonthDayNano::$bound =>
             {
                 IntervalMonthDayNano(None)
+            }
+            // Decimals saturate at the extreme value of their precision, not of
+            // the underlying integer type:
+            Decimal32(Some(value), precision, scale)
+                if value == $DECIMAL32_ARRAY[precision as usize] =>
+            {
+                Decimal32(None, precision, scale)
+            }
+            Decimal64(Some(value), precision, scale)
+                if value == $DECIMAL64_ARRAY[precision as usize] =>
+            {
+                Decimal64(None, precision, scale)
+            }
+            Decimal128(Some(value), precision, scale)
+                if value == $DECIMAL128_ARRAY[precision as usize] =>
+            {
+                Decimal128(None, precision, scale)
+            }
+            Decimal256(Some(value), precision, scale)
+                if value == $DECIMAL256_ARRAY[precision as usize] =>
+            {
+                Decimal256(None, precision, scale)
             }
             _ => next_value_helper::<$direction>($value),
         }
@@ -769,6 +818,9 @@ impl Interval {
         let dt =
             BinaryTypeCoercer::new(&self.data_type(), &Operator::Plus, &rhs.data_type())
                 .get_result_type()?;
+        if !is_monotonic_temporal_interval_arithmetic(self, rhs) {
+            return Self::make_unbounded(&dt);
+        }
 
         Ok(Self::new(
             add_bounds::<false>(&dt, &self.lower, &rhs.lower),
@@ -786,6 +838,18 @@ impl Interval {
         let dt =
             BinaryTypeCoercer::new(&self.data_type(), &Operator::Minus, &rhs.data_type())
                 .get_result_type()?;
+        // DataFusion evaluates `Date - Date` as an `Int64` day count, whereas
+        // Arrow's `sub_checked` kernel returns a `Duration`, so endpoint
+        // subtraction produces mismatched bound types.
+        if !is_monotonic_temporal_interval_arithmetic(self, rhs)
+            || matches!(
+                (self.data_type(), rhs.data_type()),
+                (DataType::Date32, DataType::Date32)
+                    | (DataType::Date64, DataType::Date64)
+            )
+        {
+            return Self::make_unbounded(&dt);
+        }
 
         Ok(Self::new(
             sub_bounds::<false>(&dt, &self.lower, &rhs.upper),
@@ -1049,6 +1113,80 @@ pub fn apply_operator(op: &Operator, lhs: &Interval, rhs: &Interval) -> Result<I
     }
 }
 
+/// Returns `true` unless `(lhs, rhs)` is a `temporal ± interval` pair whose
+/// ordering or endpoint monotonicity is not guaranteed.
+///
+/// Non-interval arithmetic is linear (monotonic modulo overflow). For
+/// `temporal ± interval`, calendar month-end clamping, DST day transitions,
+/// sub-unit truncation, 24-hour `Time` wrapping, and multi-field `Interval`
+/// lexicographical ordering can all break monotonicity or backward bound
+/// propagation. These cases require conservative bounds because the constraint
+/// solver also propagates bounds backwards through arithmetic:
+/// - `Timestamp` / `Date64` with a fixed (singleton) zero-month `Interval`,
+///   with zero days unless the timezone is naive, UTC, or a fixed offset and
+///   the sub-day remainder is a whole multiple of the timestamp's unit
+/// - `Date32` with a fixed (singleton) `Interval` or an `Interval(YearMonth)`
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn is_monotonic_temporal_interval_arithmetic(lhs: &Interval, rhs: &Interval) -> bool {
+    let (temporal, interval) = match (lhs.data_type(), rhs.data_type()) {
+        (DataType::Interval(_), DataType::Interval(_)) => return true,
+        (_, DataType::Interval(_)) => (lhs, rhs),
+        (DataType::Interval(_), _) => (rhs, lhs),
+        _ => return true,
+    };
+
+    // One timestamp gets no shortcut: the constraint solver also runs this
+    // backwards, where `Feb 28 - 1 month` is Jan 28 and misses Jan 31.
+    let interval_is_singleton =
+        !interval.lower.is_null() && interval.lower == interval.upper;
+
+    match temporal.data_type() {
+        DataType::Timestamp(_, _) | DataType::Date64 => {
+            let (days, nanos) = match &interval.lower {
+                ScalarValue::IntervalDayTime(Some(v)) => {
+                    (v.days, i64::from(v.milliseconds) * 1_000_000)
+                }
+                ScalarValue::IntervalMonthDayNano(Some(v)) if v.months == 0 => {
+                    (v.days, v.nanoseconds)
+                }
+                _ => return false,
+            };
+            // Days are added in local time, so a DST transition can reverse the
+            // order of two instants. UTC and fixed offsets have no transitions.
+            let no_transitions = match temporal.data_type() {
+                DataType::Timestamp(_, Some(tz)) => {
+                    tz.as_ref() == "UTC" || tz.starts_with(['+', '-'])
+                }
+                _ => true,
+            };
+            // Arrow truncates the result to the timestamp's unit, so subtracting
+            // a finer interval from it can land below the original timestamp.
+            let unit_nanos = match temporal.data_type() {
+                DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+                DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+                DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+                _ => 1,
+            };
+            interval_is_singleton
+                && (days == 0 || (no_transitions && nanos % unit_nanos == 0))
+        }
+        DataType::Date32 => {
+            interval_is_singleton
+                || matches!(
+                    interval.data_type(),
+                    DataType::Interval(IntervalUnit::YearMonth)
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Helper function used for adding the end-point values of intervals.
 ///
 /// **Caution:** This function contains multiple calls to `unwrap()`, and may
@@ -1164,6 +1302,8 @@ fn div_bounds<const UPPER: bool>(
 ///   - The maximum representable number with the given datatype (`dt`) if
 ///     we are calculating a lower bound and we have a positive overflow.
 ///
+/// Temporal results are always converted to an unbounded endpoint.
+///
 /// **Caution:** This function contains multiple calls to `unwrap()`, and may
 /// return non-standardized interval bounds. Therefore, it should be used
 /// with caution. Currently, it is used in contexts where the `DataType`
@@ -1176,6 +1316,13 @@ fn handle_overflow<const UPPER: bool>(
     lhs: &ScalarValue,
     rhs: &ScalarValue,
 ) -> ScalarValue {
+    // The operands do not reliably give the overflow direction here: a timestamp
+    // cannot be compared with an interval, and intervals with mixed-sign fields
+    // are ordered field by field. A wrong guess prunes rows that still match.
+    if dt.is_temporal() {
+        return ScalarValue::try_from(dt).unwrap();
+    }
+
     let lhs_zero = ScalarValue::new_zero(&lhs.data_type()).unwrap();
     let rhs_zero = ScalarValue::new_zero(&rhs.data_type()).unwrap();
     let positive_sign = match op {
@@ -1195,6 +1342,8 @@ fn handle_overflow<const UPPER: bool>(
         (true, false) => {
             get_extreme_value!(
                 MIN,
+                MIN_DECIMAL32_FOR_EACH_PRECISION,
+                MIN_DECIMAL64_FOR_EACH_PRECISION,
                 MIN_DECIMAL128_FOR_EACH_PRECISION,
                 MIN_DECIMAL256_FOR_EACH_PRECISION,
                 dt
@@ -1203,6 +1352,8 @@ fn handle_overflow<const UPPER: bool>(
         (false, true) => {
             get_extreme_value!(
                 MAX,
+                MAX_DECIMAL32_FOR_EACH_PRECISION,
+                MAX_DECIMAL64_FOR_EACH_PRECISION,
                 MAX_DECIMAL128_FOR_EACH_PRECISION,
                 MAX_DECIMAL256_FOR_EACH_PRECISION,
                 dt
@@ -1215,14 +1366,30 @@ fn handle_overflow<const UPPER: bool>(
 // used without caution.
 fn next_value(value: ScalarValue) -> ScalarValue {
     use ScalarValue::*;
-    value_transition!(MAX, true, value)
+    value_transition!(
+        MAX,
+        true,
+        MAX_DECIMAL32_FOR_EACH_PRECISION,
+        MAX_DECIMAL64_FOR_EACH_PRECISION,
+        MAX_DECIMAL128_FOR_EACH_PRECISION,
+        MAX_DECIMAL256_FOR_EACH_PRECISION,
+        value
+    )
 }
 
 // This function should remain private since it may corrupt the an interval if
 // used without caution.
 fn prev_value(value: ScalarValue) -> ScalarValue {
     use ScalarValue::*;
-    value_transition!(MIN, false, value)
+    value_transition!(
+        MIN,
+        false,
+        MIN_DECIMAL32_FOR_EACH_PRECISION,
+        MIN_DECIMAL64_FOR_EACH_PRECISION,
+        MIN_DECIMAL128_FOR_EACH_PRECISION,
+        MIN_DECIMAL256_FOR_EACH_PRECISION,
+        value
+    )
 }
 
 trait OneTrait: Sized + std::ops::Add + std::ops::Sub {
@@ -1233,22 +1400,9 @@ macro_rules! impl_OneTrait{
 }
 impl_OneTrait! {u8, u16, u32, u64, i8, i16, i32, i64, i128}
 
-impl OneTrait for IntervalDayTime {
+impl OneTrait for i256 {
     fn one() -> Self {
-        IntervalDayTime {
-            days: 0,
-            milliseconds: 1,
-        }
-    }
-}
-
-impl OneTrait for IntervalMonthDayNano {
-    fn one() -> Self {
-        IntervalMonthDayNano {
-            months: 0,
-            days: 0,
-            nanoseconds: 1,
-        }
+        i256::ONE
     }
 }
 
@@ -1263,6 +1417,54 @@ fn increment_decrement<const INC: bool, T: OneTrait + SubAssign + AddAssign>(
         value.sub_assign(T::one());
     }
     value
+}
+
+/// Adjacent `IntervalDayTime` in its `Ord`, lexicographic over `(days,
+/// milliseconds)`: stepping past a millisecond bound carries into `days`.
+fn adjacent_day_time<const INC: bool>(value: IntervalDayTime) -> IntervalDayTime {
+    let IntervalDayTime { days, milliseconds } = value;
+    if INC {
+        match milliseconds.checked_add(1) {
+            Some(milliseconds) => IntervalDayTime::new(days, milliseconds),
+            // `value_transition!` maps `MAX`/`MIN` to unbounded first, so the
+            // carry cannot overflow.
+            None => IntervalDayTime::new(days + 1, i32::MIN),
+        }
+    } else {
+        match milliseconds.checked_sub(1) {
+            Some(milliseconds) => IntervalDayTime::new(days, milliseconds),
+            None => IntervalDayTime::new(days - 1, i32::MAX),
+        }
+    }
+}
+
+/// Adjacent `IntervalMonthDayNano` in its `Ord`, lexicographic over
+/// `(months, days, nanoseconds)`; see [`adjacent_day_time`].
+fn adjacent_month_day_nano<const INC: bool>(
+    value: IntervalMonthDayNano,
+) -> IntervalMonthDayNano {
+    let IntervalMonthDayNano {
+        months,
+        days,
+        nanoseconds,
+    } = value;
+    if INC {
+        match nanoseconds.checked_add(1) {
+            Some(nanoseconds) => IntervalMonthDayNano::new(months, days, nanoseconds),
+            None => match days.checked_add(1) {
+                Some(days) => IntervalMonthDayNano::new(months, days, i64::MIN),
+                None => IntervalMonthDayNano::new(months + 1, i32::MIN, i64::MIN),
+            },
+        }
+    } else {
+        match nanoseconds.checked_sub(1) {
+            Some(nanoseconds) => IntervalMonthDayNano::new(months, days, nanoseconds),
+            None => match days.checked_sub(1) {
+                Some(days) => IntervalMonthDayNano::new(months, days, i64::MAX),
+                None => IntervalMonthDayNano::new(months - 1, i32::MAX, i64::MAX),
+            },
+        }
+    }
 }
 
 /// This function returns the next/previous value depending on the `INC` value.
@@ -1287,6 +1489,23 @@ fn next_value_helper<const INC: bool>(value: ScalarValue) -> ScalarValue {
         UInt16(Some(val)) => UInt16(Some(increment_decrement::<INC, u16>(val))),
         UInt32(Some(val)) => UInt32(Some(increment_decrement::<INC, u32>(val))),
         UInt64(Some(val)) => UInt64(Some(increment_decrement::<INC, u64>(val))),
+        // Decimals step by one unit in the last place, keeping precision and scale:
+        Decimal32(Some(val), precision, scale) => {
+            Decimal32(Some(increment_decrement::<INC, i32>(val)), precision, scale)
+        }
+        Decimal64(Some(val), precision, scale) => {
+            Decimal64(Some(increment_decrement::<INC, i64>(val)), precision, scale)
+        }
+        Decimal128(Some(val), precision, scale) => Decimal128(
+            Some(increment_decrement::<INC, i128>(val)),
+            precision,
+            scale,
+        ),
+        Decimal256(Some(val), precision, scale) => Decimal256(
+            Some(increment_decrement::<INC, i256>(val)),
+            precision,
+            scale,
+        ),
         DurationSecond(Some(val)) => {
             DurationSecond(Some(increment_decrement::<INC, i64>(val)))
         }
@@ -1314,15 +1533,11 @@ fn next_value_helper<const INC: bool>(value: ScalarValue) -> ScalarValue {
         IntervalYearMonth(Some(val)) => {
             IntervalYearMonth(Some(increment_decrement::<INC, i32>(val)))
         }
-        IntervalDayTime(Some(val)) => IntervalDayTime(Some(increment_decrement::<
-            INC,
-            arrow::datatypes::IntervalDayTime,
-        >(val))),
+        IntervalDayTime(Some(val)) => {
+            IntervalDayTime(Some(adjacent_day_time::<INC>(val)))
+        }
         IntervalMonthDayNano(Some(val)) => {
-            IntervalMonthDayNano(Some(increment_decrement::<
-                INC,
-                arrow::datatypes::IntervalMonthDayNano,
-            >(val)))
+            IntervalMonthDayNano(Some(adjacent_month_day_nano::<INC>(val)))
         }
         _ => value, // Unbounded values return without change.
     }
@@ -2366,7 +2581,10 @@ mod tests {
 
     use crate::interval_arithmetic::NullableInterval;
     use arrow::compute::CastOptions;
-    use arrow::datatypes::DataType;
+    use arrow::datatypes::{
+        DataType, MAX_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL128_FOR_EACH_PRECISION,
+        i256,
+    };
     use datafusion_common::rounding::{next_down, next_up};
     use datafusion_common::{Result, ScalarValue};
 
@@ -2782,6 +3000,181 @@ mod tests {
             assert_eq!(next_value(inf.clone()), inf);
             assert_eq!(prev_value(inf.clone()), inf);
         });
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_next_prev_value_decimal() {
+        use ScalarValue::*;
+
+        // Decimals step by one unit in the last place, keeping precision and scale:
+        let cases = vec![
+            (Decimal32(Some(2400), 9, 2), Decimal32(Some(2401), 9, 2)),
+            (Decimal64(Some(2400), 18, 2), Decimal64(Some(2401), 18, 2)),
+            (Decimal128(Some(2400), 15, 2), Decimal128(Some(2401), 15, 2)),
+            (
+                Decimal256(Some(i256::from(2400)), 40, 2),
+                Decimal256(Some(i256::from(2401)), 40, 2),
+            ),
+            (Decimal128(Some(-1), 3, 2), Decimal128(Some(0), 3, 2)),
+        ];
+        for (value, next) in cases {
+            assert_eq!(next_value(value.clone()), next);
+            assert_eq!(prev_value(next), value);
+        }
+
+        // Values at the extremes of their precision (e.g. -9.99 and 9.99 for
+        // precision 3, scale 2) become unbounded:
+        let d128_max = MAX_DECIMAL128_FOR_EACH_PRECISION[38];
+        let d128_min = MIN_DECIMAL128_FOR_EACH_PRECISION[38];
+        let cases = vec![
+            (
+                Decimal32(Some(-999), 3, 2),
+                Decimal32(Some(999), 3, 2),
+                Decimal32(Some(-998), 3, 2),
+                Decimal32(Some(998), 3, 2),
+                Decimal32(None, 3, 2),
+            ),
+            (
+                Decimal64(Some(-999), 3, 2),
+                Decimal64(Some(999), 3, 2),
+                Decimal64(Some(-998), 3, 2),
+                Decimal64(Some(998), 3, 2),
+                Decimal64(None, 3, 2),
+            ),
+            (
+                Decimal128(Some(-999), 3, 2),
+                Decimal128(Some(999), 3, 2),
+                Decimal128(Some(-998), 3, 2),
+                Decimal128(Some(998), 3, 2),
+                Decimal128(None, 3, 2),
+            ),
+            (
+                Decimal256(Some(i256::from(-999)), 3, 2),
+                Decimal256(Some(i256::from(999)), 3, 2),
+                Decimal256(Some(i256::from(-998)), 3, 2),
+                Decimal256(Some(i256::from(998)), 3, 2),
+                Decimal256(None, 3, 2),
+            ),
+            (
+                Decimal128(Some(d128_min), 38, 0),
+                Decimal128(Some(d128_max), 38, 0),
+                Decimal128(Some(d128_min + 1), 38, 0),
+                Decimal128(Some(d128_max - 1), 38, 0),
+                Decimal128(None, 38, 0),
+            ),
+        ];
+        for (min, max, after_min, before_max, inf) in cases {
+            assert_eq!(next_value(max.clone()), inf);
+            assert_eq!(prev_value(max), before_max);
+
+            assert_eq!(prev_value(min.clone()), inf);
+            assert_eq!(next_value(min), after_min);
+
+            assert_eq!(next_value(inf.clone()), inf);
+            assert_eq!(prev_value(inf.clone()), inf);
+        }
+    }
+
+    #[test]
+    fn test_satisfy_strict_comparison_decimal() -> Result<()> {
+        use ScalarValue::*;
+
+        // x in [0.00, 50.00], constraint 24.00 > x tightens x to [0.00, 23.99]:
+        let x =
+            Interval::try_new(Decimal128(Some(0), 15, 2), Decimal128(Some(5000), 15, 2))?;
+        let literal = Interval::try_new(
+            Decimal128(Some(2400), 15, 2),
+            Decimal128(Some(2400), 15, 2),
+        )?;
+        let (_, x_lt) = satisfy_greater(&literal, &x, true)?.unwrap();
+        assert_eq!(
+            x_lt,
+            Interval::try_new(Decimal128(Some(0), 15, 2), Decimal128(Some(2399), 15, 2))?
+        );
+
+        // Constraint x > 24.00 tightens x to [24.01, 50.00]:
+        let (x_gt, _) = satisfy_greater(&x, &literal, true)?.unwrap();
+        assert_eq!(
+            x_gt,
+            Interval::try_new(
+                Decimal128(Some(2401), 15, 2),
+                Decimal128(Some(5000), 15, 2),
+            )?
+        );
+
+        // Non-strict comparisons keep the closed bound:
+        let (_, x_le) = satisfy_greater(&literal, &x, false)?.unwrap();
+        assert_eq!(
+            x_le,
+            Interval::try_new(Decimal128(Some(0), 15, 2), Decimal128(Some(2400), 15, 2))?
+        );
+
+        // A strict bound at the precision's extreme conservatively becomes
+        // unbounded instead of stepping past it (x > 9.99 for Decimal128(3, 2)):
+        let x = Interval::make_unbounded(&DataType::Decimal128(3, 2))?;
+        let max =
+            Interval::try_new(Decimal128(Some(999), 3, 2), Decimal128(Some(999), 3, 2))?;
+        let (x_gt, _) = satisfy_greater(&x, &max, true)?.unwrap();
+        assert_eq!(x_gt, Interval::make_unbounded(&DataType::Decimal128(3, 2))?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_next_prev_value_composite_intervals() -> Result<()> {
+        use ScalarValue::{IntervalDayTime as DayTime, IntervalMonthDayNano as MDN};
+        use arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+        let day_time = |days, ms| DayTime(Some(IntervalDayTime::new(days, ms)));
+        let mdn = |months, days, nanos| {
+            MDN(Some(IntervalMonthDayNano::new(months, days, nanos)))
+        };
+
+        // The smallest component carries into the next one at its bound.
+        assert_eq!(next_value(day_time(0, i32::MAX)), day_time(1, i32::MIN));
+        assert_eq!(prev_value(day_time(1, i32::MIN)), day_time(0, i32::MAX));
+        assert_eq!(next_value(mdn(0, 0, i64::MAX)), mdn(0, 1, i64::MIN));
+        assert_eq!(prev_value(mdn(0, 1, i64::MIN)), mdn(0, 0, i64::MAX));
+        assert_eq!(
+            next_value(mdn(0, i32::MAX, i64::MAX)),
+            mdn(1, i32::MIN, i64::MIN)
+        );
+        assert_eq!(
+            prev_value(mdn(1, i32::MIN, i64::MIN)),
+            mdn(0, i32::MAX, i64::MAX)
+        );
+
+        assert_eq!(next_value(day_time(3, 7)), day_time(3, 8));
+        assert_eq!(prev_value(mdn(3, 2, 1)), mdn(3, 2, 0));
+
+        assert_eq!(
+            next_value(DayTime(Some(IntervalDayTime::MAX))),
+            DayTime(None)
+        );
+        assert_eq!(
+            prev_value(DayTime(Some(IntervalDayTime::MIN))),
+            DayTime(None)
+        );
+        assert_eq!(next_value(MDN(Some(IntervalMonthDayNano::MAX))), MDN(None));
+        assert_eq!(prev_value(MDN(Some(IntervalMonthDayNano::MIN))), MDN(None));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_satisfy_greater_composite_interval_carry() -> Result<()> {
+        use ScalarValue::IntervalDayTime as DayTime;
+        use arrow::datatypes::IntervalDayTime;
+        let day_time = |days, ms| DayTime(Some(IntervalDayTime::new(days, ms)));
+
+        // The reproduction from #25573: strict propagation needed the successor
+        // of `(0, i32::MAX)` and panicked instead.
+        let left = Interval::try_new(day_time(0, i32::MIN), day_time(1, i32::MAX))?;
+        let right = Interval::try_new(day_time(0, i32::MAX), day_time(1, i32::MAX))?;
+        let (new_left, new_right) = satisfy_greater(&left, &right, true)?.unwrap();
+        assert_eq!(new_left.lower(), &day_time(1, i32::MIN));
+        assert_eq!(new_right.upper(), &day_time(1, i32::MAX - 1));
 
         Ok(())
     }
@@ -3714,6 +4107,31 @@ mod tests {
                 ScalarValue::Float64(Some(next_up(100.))),
                 false,
             ),
+            // These bounds used to lose their fraction, putting 1 inside them
+            (
+                Interval::try_new(
+                    ScalarValue::Decimal32(Some(150), 9, 2),
+                    ScalarValue::Decimal32(Some(250), 9, 2),
+                )?,
+                ScalarValue::Int64(Some(1)),
+                false,
+            ),
+            (
+                Interval::try_new(
+                    ScalarValue::Decimal32(Some(150), 9, 2),
+                    ScalarValue::Decimal32(Some(250), 9, 2),
+                )?,
+                ScalarValue::Int64(Some(2)),
+                true,
+            ),
+            (
+                Interval::try_new(
+                    ScalarValue::Decimal32(Some(150), 9, 2),
+                    ScalarValue::Decimal32(Some(250), 9, 2),
+                )?,
+                ScalarValue::Int64(Some(3)),
+                false,
+            ),
         ];
 
         for (interval, value, expected) in possible_cases {
@@ -4598,6 +5016,34 @@ mod tests {
             result,
             ScalarValue::Decimal128(Some(99999999999999999999999999999999999999), 38, 35)
         );
+
+        // Test Decimal32/Decimal64 underflow handling:
+        let op = Operator::Minus;
+        let dt = DataType::Decimal32(3, 2);
+        let lhs = ScalarValue::Decimal32(Some(-999), 3, 2);
+        let rhs = ScalarValue::Decimal32(Some(1), 3, 2);
+        let result = handle_overflow::<true>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal32(Some(-999), 3, 2));
+        let result = handle_overflow::<false>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal32(None, 3, 2));
+
+        let dt = DataType::Decimal64(3, 2);
+        let lhs = ScalarValue::Decimal64(Some(-999), 3, 2);
+        let rhs = ScalarValue::Decimal64(Some(1), 3, 2);
+        let result = handle_overflow::<true>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal64(Some(-999), 3, 2));
+        let result = handle_overflow::<false>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal64(None, 3, 2));
+
+        // Temporal overflow leaves both bounds open:
+        let max = ScalarValue::TimestampNanosecond(Some(i64::MAX), None);
+        let minus_one_second = ScalarValue::new_interval_mdn(0, 0, -1_000_000_000);
+        let dt = max.data_type();
+        let op = Operator::Minus;
+        let result = handle_overflow::<true>(&dt, op, &max, &minus_one_second);
+        assert_eq!(result, ScalarValue::TimestampNanosecond(None, None));
+        let result = handle_overflow::<false>(&dt, op, &max, &minus_one_second);
+        assert_eq!(result, ScalarValue::TimestampNanosecond(None, None));
 
         Ok(())
     }
@@ -5550,5 +5996,172 @@ mod tests {
                 "Failed for interval: {interval} and value {value:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_timestamp_day_interval_monotonicity_by_timezone() -> Result<()> {
+        use crate::interval_arithmetic::is_monotonic_temporal_interval_arithmetic;
+        use arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+
+        let day =
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 1, 0)));
+        let hour = ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+            0,
+            0,
+            3_600_000_000_000,
+        )));
+        let day_time = ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(1, 0)));
+        // 2023-11-05 05:30Z and 06:10Z: 01:30 EDT and 01:10 EST in New York.
+        for (tz, interval, expected) in [
+            (Some("America/New_York"), &day, false),
+            (Some("America/New_York"), &day_time, false),
+            (Some("America/New_York"), &hour, true),
+            (Some("UTC"), &day, true),
+            (Some("+05:30"), &day, true),
+            (Some("-08:00"), &day, true),
+            (None, &day_time, true),
+        ] {
+            let ts = Interval::try_new(
+                ScalarValue::TimestampSecond(Some(1_699_162_200), tz.map(Into::into)),
+                ScalarValue::TimestampSecond(Some(1_699_164_600), tz.map(Into::into)),
+            )?;
+            let interval = Interval::from(interval.clone());
+            assert_eq!(
+                is_monotonic_temporal_interval_arithmetic(&ts, &interval),
+                expected,
+                "{tz:?} + {interval}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_monotonic_temporal_interval_arithmetic_other_arms() -> Result<()> {
+        use crate::interval_arithmetic::is_monotonic_temporal_interval_arithmetic;
+        use arrow::datatypes::{IntervalMonthDayNano, TimeUnit};
+
+        let months = |m| {
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(m, 0, 0)))
+        };
+        // interval ± interval
+        let interval_range = Interval::try_new(months(1), months(2))?;
+        assert!(is_monotonic_temporal_interval_arithmetic(
+            &Interval::from(months(1)),
+            &interval_range
+        ));
+        // Feb 28 - 1 month is one value, but not the only one that maps to Feb 28.
+        let ts = ScalarValue::TimestampSecond(Some(1_677_546_000), None);
+        assert!(!is_monotonic_temporal_interval_arithmetic(
+            &Interval::from(ts),
+            &Interval::from(months(1))
+        ));
+        // Date32 plus a range of whole months
+        let dates = Interval::try_new(
+            ScalarValue::Date32(Some(19_387)),
+            ScalarValue::Date32(Some(19_388)),
+        )?;
+        let year_months = Interval::try_new(
+            ScalarValue::IntervalYearMonth(Some(1)),
+            ScalarValue::IntervalYearMonth(Some(3)),
+        )?;
+        assert!(is_monotonic_temporal_interval_arithmetic(
+            &dates,
+            &year_months
+        ));
+        // An interval column with unknown bounds is not one fixed interval.
+        let unknown = Interval::make_unbounded(&months(1).data_type())?;
+        assert!(!is_monotonic_temporal_interval_arithmetic(&dates, &unknown));
+        // Singleton Time ± Interval must return unbounded rather than panicking.
+        let time: Interval = ScalarValue::Time32Second(Some(86_399)).into();
+        let second: Interval = ScalarValue::IntervalMonthDayNano(Some(
+            IntervalMonthDayNano::new(0, 0, 1_000_000_000),
+        ))
+        .into();
+        assert!(!is_monotonic_temporal_interval_arithmetic(&time, &second));
+        assert_eq!(
+            time.add(&second)?,
+            Interval::make_unbounded(&DataType::Time32(TimeUnit::Second))?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_timestamp_day_interval_finer_than_unit() -> Result<()> {
+        use crate::interval_arithmetic::is_monotonic_temporal_interval_arithmetic;
+        use arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
+
+        let second = |v| ScalarValue::TimestampSecond(Some(v), None);
+        let milli = |v| ScalarValue::TimestampMillisecond(Some(v), None);
+        let micro = |v| ScalarValue::TimestampMicrosecond(Some(v), None);
+        let nano = |v| ScalarValue::TimestampNanosecond(Some(v), None);
+        let date64 = |v: i64| ScalarValue::Date64(Some(v * 86_400_000));
+        let mdn = |days, nanos| {
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(
+                0, days, nanos,
+            )))
+        };
+        let day_time =
+            |days, ms| ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, ms)));
+        for (lower, upper, interval, expected) in [
+            (second(1), second(2), mdn(1, 500_000_000), false),
+            (second(1), second(2), mdn(1, 1_000_000_000), true),
+            (second(1), second(2), day_time(1, 500), false),
+            (second(1), second(2), day_time(1, 1_000), true),
+            // Without days, the solver uses an exact `Duration` instead.
+            (second(1), second(2), mdn(0, 500_000_000), true),
+            (milli(1), milli(2), mdn(1, 500_000), false),
+            (milli(1), milli(2), mdn(1, 1_000_000), true),
+            (micro(1), micro(2), mdn(1, 500), false),
+            (micro(1), micro(2), mdn(1, 1_000), true),
+            (nano(1), nano(2), mdn(1, 1), true),
+            (date64(1), date64(2), mdn(1, 0), true),
+            (date64(1), date64(2), day_time(1, 0), true),
+        ] {
+            let ts = Interval::try_new(lower, upper)?;
+            let interval = Interval::from(interval);
+            assert_eq!(
+                is_monotonic_temporal_interval_arithmetic(&ts, &interval),
+                expected,
+                "{} + {interval}",
+                ts.data_type()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timestamp_with_timezone_overflow_preserves_timezone() -> Result<()> {
+        use arrow::datatypes::{IntervalDayTime, TimeUnit};
+
+        // Day arithmetic in DST zones already yields unbounded endpoints.
+        let tz: Option<std::sync::Arc<str>> = Some("+05:30".into());
+        let days = |days| -> Interval {
+            ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(days, 0))).into()
+        };
+
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            let dt = DataType::Timestamp(unit, tz.clone());
+            let max: Interval = ScalarValue::max(&dt).unwrap().into();
+            let min: Interval = ScalarValue::min(&dt).unwrap().into();
+            for result in [
+                max.add(days(1))?,
+                min.add(days(-1))?,
+                max.sub(days(-1))?,
+                min.sub(days(1))?,
+            ] {
+                // ScalarValue equality ignores the time zone.
+                for bound in [result.lower(), result.upper()] {
+                    assert!(bound.is_null(), "{bound:?}");
+                    assert_eq!(bound.data_type(), dt);
+                }
+            }
+        }
+
+        Ok(())
     }
 }

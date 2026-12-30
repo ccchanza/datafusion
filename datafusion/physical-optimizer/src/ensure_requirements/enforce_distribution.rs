@@ -19,11 +19,9 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use crate::join_selection::below_collect_thresholds;
 use crate::output_requirements::OutputRequirementExec;
-use crate::utils::{
-    add_sort_above_with_check, is_coalesce_partitions, is_repartition,
-    is_sort_preserving_merge,
-};
+use crate::utils::{add_sort_above_with_check, is_limit, is_sort_preserving_merge};
 
 use arrow::compute::SortOptions;
 use datafusion_common::config::ConfigOptions;
@@ -327,6 +325,10 @@ pub fn reorder_aggregate_keys(
         && *agg_exec.mode() == AggregateMode::Partial
     {
         let group_exprs = agg_exec.group_expr().expr();
+        let mut orig_to_new = vec![0; positions.len()];
+        for (new_idx, &orig_idx) in positions.iter().enumerate() {
+            orig_to_new[orig_idx] = new_idx;
+        }
         let new_group_exprs = positions
             .into_iter()
             .map(|idx| group_exprs[idx].clone())
@@ -373,13 +375,13 @@ pub fn reorder_aggregate_keys(
             .iter()
             .map(|col| {
                 let name = col.name();
-                let index = agg_schema.index_of(name)?;
-                Ok(ProjectionExpr {
+                let index = orig_to_new[col.index()];
+                ProjectionExpr {
                     expr: Arc::new(Column::new(name, index)) as _,
                     alias: name.to_owned(),
-                })
+                }
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         let agg_fields = agg_schema.fields();
         for (idx, field) in agg_fields.iter().enumerate().skip(output_columns.len()) {
             let name = field.name();
@@ -806,6 +808,36 @@ fn new_join_conditions(
         .collect()
 }
 
+/// Picks the mode of a hash join still in [`PartitionMode::Auto`].
+///
+/// An `Auto` join declares no distribution requirement, so its inputs would get
+/// no repartitioning. `JoinSelection` normally picks the mode first. When it
+/// hasn't (it runs later, or isn't in the rule list), use `Partitioned` if the
+/// join may repartition its inputs and `CollectLeft` otherwise: enforcement can
+/// satisfy either one.
+pub(crate) fn resolve_auto_join_mode(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    if *hash_join.partition_mode() != PartitionMode::Auto {
+        return Ok(Transformed::no(plan));
+    }
+    // A null-aware join needs global state for NULLs, so it can't be partitioned.
+    let can_repartition = config.execution.target_partitions > 1
+        && config.optimizer.repartition_joins
+        && !hash_join.null_aware;
+    let mode = if can_repartition {
+        PartitionMode::Partitioned
+    } else {
+        PartitionMode::CollectLeft
+    };
+    let resolved = hash_join.builder().with_partition_mode(mode).build()?;
+    Ok(Transformed::yes(Arc::new(resolved)))
+}
+
 /// Turns an [`InterleaveExec`] back into the equivalent [`UnionExec`], for
 /// use with `transform_down` before distribution is (re-)enforced.
 ///
@@ -1017,18 +1049,62 @@ fn add_merge_on_top(input: DistributionContext) -> DistributionContext {
 /// A distribution operator with a fetch also selects rows. Stop at that
 /// boundary so neither its limit nor an ordered merge's TopK selection is
 /// moved across another operator.
+///
+/// When `marked`, a limit depends on `distribution_context` (see
+/// [`mark_limit_inputs`]): nothing is removed, so the order and the
+/// partitions the limit reads stay as they are. A removed operator is never
+/// marked, so the removal does not reach a marked one below it either.
 fn remove_dist_changing_operators(
     mut distribution_context: DistributionContext,
+    marked: bool,
 ) -> DistributionContext {
+    if marked {
+        return distribution_context;
+    }
     while distribution_context.plan.fetch().is_none()
-        && (is_repartition(&distribution_context.plan)
-            || is_coalesce_partitions(&distribution_context.plan)
-            || is_sort_preserving_merge(&distribution_context.plan))
+        && distribution_context.plan.only_changes_distribution()
+        && distribution_context.children.len() == 1
     {
-        // All of the above operators have a single child.
         distribution_context = distribution_context.children.swap_remove(0);
     }
     distribution_context
+}
+
+/// The top-down step before [`ensure_distribution_with_stats`]: marks, in
+/// [`DistributionContext::data`], the nodes whose rows a limit depends on.
+/// When an input of a limit, or of an operator with a fetch, reaches a merge
+/// through nodes that keep the order of that input, such as projections, the
+/// mark goes down to that merge. [`ensure_distribution_with_stats`] does not
+/// remove the marked nodes, and does not split them into more partitions for
+/// parallelism.
+///
+/// The bottom-up step reads a node's mark before it sets the flags of the
+/// node's children, so the two uses of `data` do not overlap.
+pub(crate) fn mark_limit_inputs(
+    mut dist_context: DistributionContext,
+) -> Result<Transformed<DistributionContext>> {
+    let marks = limit_input_marks(&dist_context.plan, dist_context.data);
+    for (child, marked) in dist_context.children.iter_mut().zip(marks) {
+        child.data = marked;
+    }
+    Ok(Transformed::no(dist_context))
+}
+
+/// The marks of [`mark_limit_inputs`] for the children of `plan`, which is
+/// itself `marked` or not.
+fn limit_input_marks(plan: &Arc<dyn ExecutionPlan>, marked: bool) -> Vec<bool> {
+    let passes_mark = !is_sort_preserving_merge(plan)
+        && (marked || is_limit(plan) || plan.fetch().is_some());
+    izip!(plan.children(), plan.maintains_input_order())
+        .map(|(child, maintains)| passes_mark && maintains && reaches_merge(child))
+        .collect()
+}
+
+/// Whether `plan` is a merge, or keeps the order of a child that reaches one.
+fn reaches_merge(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    is_sort_preserving_merge(plan)
+        || izip!(plan.children(), plan.maintains_input_order())
+            .any(|(child, maintains)| maintains && reaches_merge(child))
 }
 
 /// Updates the [`DistributionContext`] if preserving ordering while changing partitioning is not helpful or desirable.
@@ -1409,9 +1485,10 @@ fn enforce_distribution_relationships(
     plan_name: &str,
     input_distributions: &InputDistributionRequirements,
     children: &mut [DistributionChildState],
-    target_partitions: usize,
+    config: &ConfigOptions,
     stats_ctx: &StatisticsContext,
 ) -> Result<()> {
+    let target_partitions = config.execution.target_partitions;
     let mut repartitioned_for_relationship = vec![false; children.len()];
 
     loop {
@@ -1495,6 +1572,29 @@ fn enforce_distribution_relationships(
                     }
                 }
             };
+
+        // A small input's range split points can put most rows of a larger input
+        // in one partition, so do not adapt a child above the `CollectLeft`
+        // thresholds to a range reference below them; fall back to hash
+        // partitioning instead. Keep any other reference, so that it is not
+        // shuffled as well: hash partitioning does not depend on the data.
+        let best_satisfied_child = best_satisfied_child.filter(|(ref_idx, part)| {
+            let is_small = |idx: usize| {
+                let stats = stats_ctx
+                    .compute_arc(&children[idx].context.plan, &StatisticsArgs::new())
+                    .ok()?;
+                below_collect_thresholds(
+                    &stats,
+                    config.optimizer.hash_join_single_partition_threshold,
+                    config.optimizer.hash_join_single_partition_threshold_rows,
+                )
+            };
+            !matches!(part, Partitioning::Range(_))
+                || is_small(*ref_idx) != Some(true)
+                || !unsatisfied_children
+                    .iter()
+                    .any(|&child_idx| is_small(child_idx) == Some(false))
+        });
 
         // Validate that best_satisfied_child can be adapted across all unsatisfied children in the group
         let best_satisfied_child =
@@ -1655,7 +1755,12 @@ pub fn ensure_distribution_with_stats(
     config: &ConfigOptions,
     stats_ctx: &StatisticsContext,
 ) -> Result<Transformed<DistributionContext>> {
-    let dist_context = update_children(dist_context)?;
+    // The marks of `mark_limit_inputs`, read before `update_children` reuses
+    // `data`. A limit above a marked node depends on its rows, so it stays as
+    // it is.
+    let marked = dist_context.data;
+    let marked_children = limit_input_marks(&dist_context.plan, marked);
+    let dist_context = update_children(dist_context, &marked_children)?;
 
     if dist_context.plan.children().is_empty() {
         return Ok(Transformed::no(dist_context));
@@ -1688,7 +1793,9 @@ pub fn ensure_distribution_with_stats(
         mut plan,
         data,
         children,
-    } = remove_dist_changing_operators(dist_context);
+    } = remove_dist_changing_operators(dist_context, marked);
+    // The removal can leave a limit as `plan`, so the marks are taken again.
+    let marked_children = limit_input_marks(&plan, marked);
 
     if let Some(exec) = plan.downcast_ref::<WindowAggExec>() {
         if let Some(updated_window) = get_best_fitting_window(
@@ -1757,12 +1864,21 @@ pub fn ensure_distribution_with_stats(
     };
 
     let input_distributions = plan.input_distribution_requirements();
-    let repartition_status_flags = get_repartition_requirement_status(
+    let mut repartition_status_flags = get_repartition_requirement_status(
         &plan,
         batch_size,
         should_use_estimates,
         stats_ctx,
     )?;
+    // A limit reads the rows of a marked child in their partitions, so the
+    // child is not split into more of them for parallelism. Both sides of a
+    // partitioned join must keep the same partitions.
+    let keep_partitions = marked_children.contains(&true);
+    for (status, &marked) in repartition_status_flags.iter_mut().zip(&marked_children) {
+        if marked || (keep_partitions && is_partitioned_join) {
+            status.roundrobin_beneficial_stats = false;
+        }
+    }
     // This loop iterates over all the children to:
     // - Increase parallelism for every child if it is beneficial.
     // - Satisfy the distribution requirements of every child, if it is not
@@ -1813,6 +1929,12 @@ pub fn ensure_distribution_with_stats(
             match &requirement {
                 Distribution::SinglePartition => {
                     child = add_merge_on_top(child);
+                    // The limit depends on the merge added for a marked child,
+                    // so an ancestor does not replace it.
+                    if marked_children[child_idx] && is_sort_preserving_merge(&child.plan)
+                    {
+                        child.data = false;
+                    }
                 }
                 Distribution::HashPartitioned(_) | Distribution::KeyPartitioned(_) => {
                     let child_partitions =
@@ -1838,6 +1960,7 @@ pub fn ensure_distribution_with_stats(
                             },
                         );
                     let should_add_repartition = hash_necessary
+                        && !(keep_partitions && partitioning_satisfied)
                         && policy.needs_hash_repartition(
                             partitioning_satisfied,
                             child_partitions,
@@ -1923,7 +2046,7 @@ pub fn ensure_distribution_with_stats(
         plan.name(),
         &input_distributions,
         &mut children,
-        target_partitions,
+        config,
         stats_ctx,
     )?;
 
@@ -2065,8 +2188,18 @@ pub fn ensure_distribution_with_stats(
 /// necessary.
 pub type DistributionContext = PlanContext<bool>;
 
-fn update_children(mut dist_context: DistributionContext) -> Result<DistributionContext> {
-    for child_context in dist_context.children.iter_mut() {
+/// `marked_children` are the marks of [`limit_input_marks`] for the children.
+fn update_children(
+    mut dist_context: DistributionContext,
+    marked_children: &[bool],
+) -> Result<DistributionContext> {
+    for (child_context, marked) in dist_context.children.iter_mut().zip(marked_children) {
+        // A distribution operator a limit depends on is not tracked, so an
+        // ancestor does not replace it. Other ones below the limit still are.
+        if *marked && child_context.plan.only_changes_distribution() {
+            child_context.data = false;
+            continue;
+        }
         child_context.data = if let Some(repartition) =
             child_context.plan.downcast_ref::<RepartitionExec>()
         {
